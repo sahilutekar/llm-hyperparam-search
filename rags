@@ -1,0 +1,162 @@
+# ============================================
+# 📌 INSTALL DEPENDENCIES
+# ============================================
+!pip install -q ragas datasets llama-index llama-index-embeddings-huggingface llama-index-llms-llama-cpp 
+%pip install llama-index-embeddings-huggingface
+
+
+# ============================================
+# 📌 IMPORTS
+# ============================================
+import logging
+import sys
+import matplotlib.pyplot as plt
+import pandas as pd
+
+logging.basicConfig(stream=sys.stdout, level=logging.INFO)
+logging.getLogger().addHandler(logging.StreamHandler(stream=sys.stdout))
+
+from llama_index.core import Settings, VectorStoreIndex, SimpleDirectoryReader
+from llama_index.llms.llama_cpp import LlamaCPP
+from llama_index.llms.llama_cpp.llama_utils import messages_to_prompt, completion_to_prompt
+from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+
+from ragas import evaluate
+from ragas.metrics import Faithfulness, AnswerRelevancy, AnswerCorrectness
+from datasets import Dataset
+
+# ============================================
+# 📌 HYPERPARAMETER SEARCH SPACE
+# ============================================
+temperatures = [0.1, 0.5, 0.9]
+max_new_tokens_list = [128, 256, 512]
+chunk_sizes = [128, 256, 512]
+
+best_score = -1
+best_params = {}
+all_results = []
+
+# ============================================
+# 📌 EMBEDDING MODEL (FIXED)
+# ============================================
+embed_model = HuggingFaceEmbedding(model_name="thenlper/gte-large")
+# embed_model = HuggingFaceEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2") # use light weight embeddings models 
+
+# Set it globally
+Settings.embed_model = embed_model
+
+# ============================================
+# 📌 LOAD DOCUMENTS
+# ============================================
+doc_reader = SimpleDirectoryReader(input_files=['/content/book (1).pdf'])
+documents = doc_reader.load_data()
+
+# ============================================
+# 📌 QUESTIONS + GROUND TRUTH
+# ============================================
+TEST_QUESTIONS = [
+    "What is cancer?",
+    "What are the causes of cancer?"
+]
+
+GROUND_TRUTH = [
+    "Cancer is a disease characterized by uncontrolled cell growth.",
+    "Cancer is caused by genetic mutations, lifestyle factors, and environmental exposure."
+]
+
+# ============================================
+# 📌 TUNE HYPERPARAMETERS
+# ============================================
+for temp in temperatures:
+    for max_tokens in max_new_tokens_list:
+        for c_size in chunk_sizes:
+            print(f"\n--- Testing: Temp={temp}, MaxTokens={max_tokens}, ChunkSize={c_size} ---")
+            try:
+                current_llm = LlamaCPP(
+                    model_url='https://huggingface.co/TheBloke/Mistral-7B-Instruct-v0.1-GGUF/resolve/main/mistral-7b-instruct-v0.1.Q4_K_M.gguf',
+                    # model_url='https://huggingface.co/thenlper/gte-small', # use small model 
+                    #  context_window=1024,  # smaller context works fine for small PDFs
+                    # model_kwargs={"n_gpu_layers": 0},  # run on CPU if needed
+                    temperature=temp,
+                    max_new_tokens=max_tokens,
+                    context_window=3900,
+                    model_kwargs={"n_gpu_layers": 1},
+                    messages_to_prompt=messages_to_prompt,
+                    completion_to_prompt=completion_to_prompt,
+                    verbose=False,
+
+                )
+
+                Settings.llm = current_llm
+                Settings.chunk_size = c_size
+
+                index = VectorStoreIndex.from_documents(documents)
+                query_engine = index.as_query_engine()
+
+                questions, answers, contexts = [], [], []
+                for q in TEST_QUESTIONS:
+                    resp = query_engine.query(q)
+                    questions.append(q)
+                    answers.append(str(resp))
+                    contexts.append([node.get_content() for node in resp.source_nodes])
+
+                ragas_dataset = Dataset.from_dict({
+                    "question": questions,
+                    "answer": answers,
+                    "contexts": contexts,
+                    "ground_truth": GROUND_TRUTH,
+                })
+
+                metrics = [
+                    Faithfulness(llm=current_llm),
+                    AnswerRelevancy(llm=current_llm),
+                    AnswerCorrectness()
+                ]
+
+                scores = evaluate(ragas_dataset, metrics=metrics)
+                avg_score = (scores["faithfulness"] + scores["answer_relevancy"] + scores["answer_correctness"]) / 3
+
+                print("RAGAS Scores:", scores)
+                print("Average Score:", avg_score)
+
+                all_results.append([
+                    temp, max_tokens, c_size,
+                    float(scores["faithfulness"]),
+                    float(scores["answer_relevancy"]),
+                    float(scores["answer_correctness"]),
+                    float(avg_score),
+                ])
+
+                if avg_score > best_score:
+                    best_score = avg_score
+                    best_params = {
+                        "temperature": temp,
+                        "max_new_tokens": max_tokens,
+                        "chunk_size": c_size
+                    }
+
+            except Exception as e:
+                print("Error for this config:", e)
+                continue
+
+# ============================================
+# 📌 PRINT AND VISUALIZE RESULTS
+# ============================================
+print("\n===== TUNING COMPLETE =====")
+print("Best Parameters:", best_params)
+print("Best RAGAS Score:", best_score)
+
+df = pd.DataFrame(all_results, columns=[
+    "temperature", "max_new_tokens", "chunk_size",
+    "faithfulness", "answer_relevancy", "answer_correctness", "avg_score"
+])
+
+plt.figure(figsize=(12,6))
+plt.plot(df["avg_score"], marker='o')
+plt.title("RAGAS Average Score Across All Hyperparameter Runs (With GT)")
+plt.xlabel("Run #")
+plt.ylabel("Average Score")
+plt.grid(True)
+plt.show()
+
+df
